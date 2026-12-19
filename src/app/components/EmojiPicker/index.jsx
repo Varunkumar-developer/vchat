@@ -71,12 +71,22 @@ const CATEGORIES = [
   },
 ];
 
-export default function EmojiPicker({ onSelect }) {
+export default function EmojiPicker({ onSelect, darkMode = false }) {
   const [activeCategory, setActiveCategory] = useState(0);
 
   return (
-    <div className="absolute bottom-[calc(100%+12px)] left-0 z-20 w-[320px] max-w-[calc(100vw-32px)] bg-white rounded-2xl shadow-lg border border-solid border-gray-100 overflow-hidden animate-fadeIn">
-      <div className="flex items-center gap-[2px] p-[8px_12px] border-b border-solid border-gray-100">
+    <div
+      className={`absolute bottom-[calc(100%+12px)] left-0 z-20 w-[320px] max-w-[calc(100vw-32px)] rounded-2xl shadow-xl border border-solid overflow-hidden animate-fadeIn ${
+        darkMode
+          ? "bg-[#112822] border-[#1f4238] text-emerald-50"
+          : "bg-white border-gray-100 text-gray-900"
+      }`}
+    >
+      <div
+        className={`flex items-center gap-[2px] p-[8px_12px] border-b border-solid ${
+          darkMode ? "border-[#1b3a31]" : "border-gray-100"
+        }`}
+      >
         {CATEGORIES.map((cat, i) => (
           <button
             key={cat.name}
@@ -85,8 +95,12 @@ export default function EmojiPicker({ onSelect }) {
             onClick={() => setActiveCategory(i)}
             className={`text-lg leading-none p-[6px] rounded-lg cursor-pointer transition-colors ${
               activeCategory === i
-                ? "bg-gray-100 scale-110"
-                : "opacity-60 hover:bg-gray-50"
+                ? darkMode
+                  ? "bg-[#1a3a31] scale-110"
+                  : "bg-gray-100 scale-110"
+                : darkMode
+                  ? "opacity-60 hover:bg-[#1a3a31]/60"
+                  : "opacity-60 hover:bg-gray-50"
             }`}
           >
             {cat.icon}

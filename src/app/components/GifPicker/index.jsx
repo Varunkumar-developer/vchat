@@ -8,7 +8,7 @@ import {
   isKlipyConfigured,
 } from "@/lib/klipy";
 
-export default function GifPicker({ onSelect }) {
+export default function GifPicker({ onSelect, darkMode = false }) {
   const [query, setQuery] = useState("");
   const [gifs, setGifs] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -56,15 +56,29 @@ export default function GifPicker({ onSelect }) {
   }, [query]);
 
   return (
-    <div className="absolute bottom-[calc(100%+12px)] right-0 z-20 w-[320px] max-w-[calc(100vw-32px)] bg-white rounded-2xl shadow-lg border border-solid border-gray-100 overflow-hidden animate-fadeIn">
+    <div
+      className={`absolute bottom-[calc(100%+12px)] right-0 z-20 w-[320px] max-w-[calc(100vw-32px)] rounded-2xl shadow-xl border border-solid overflow-hidden animate-fadeIn ${
+        darkMode
+          ? "bg-[#112822] border-[#1f4238] text-emerald-50"
+          : "bg-white border-gray-100 text-gray-900"
+      }`}
+    >
       {/* Search */}
-      <div className="p-[8px_12px] border-b border-solid border-gray-100">
+      <div
+        className={`p-[8px_12px] border-b border-solid ${
+          darkMode ? "border-[#1b3a31]" : "border-gray-100"
+        }`}
+      >
         <input
           ref={inputRef}
           placeholder="Search KLIPY..."
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          className="w-full block rounded-lg bg-gray-50 h-[34px] outline-none px-[12px] text-sm focus:bg-white focus:ring-1 focus:ring-gray-200 transition-colors"
+          className={`w-full block rounded-lg h-[34px] outline-none px-[12px] text-sm transition-colors ${
+            darkMode
+              ? "bg-[#0c1e19] text-emerald-50 placeholder-emerald-200/40 focus:ring-1 focus:ring-emerald-600/60"
+              : "bg-gray-50 text-gray-900 focus:bg-white focus:ring-1 focus:ring-gray-200"
+          }`}
         />
       </div>
 
@@ -72,16 +86,39 @@ export default function GifPicker({ onSelect }) {
       <div className="p-[8px] h-[240px] overflow-y-auto [scrollbar-width:thin] relative">
         {!isKlipyConfigured() ? (
           <div className="h-full grid place-items-center text-center px-4">
-            <p className="text-xs text-gray-500 leading-relaxed">
-              Add <code className="bg-gray-100 px-1 py-[2px] rounded">NEXT_PUBLIC_KLIPY_API_KEY</code>{" "}
-              to <code className="bg-gray-100 px-1 py-[2px] rounded">.env.local</code> to enable
-              GIFs. Get a free key at klipy.com/developers
+            <p
+              className={`text-xs leading-relaxed ${
+                darkMode ? "text-emerald-200/70" : "text-gray-500"
+              }`}
+            >
+              Add{" "}
+              <code
+                className={`px-1 py-[2px] rounded ${
+                  darkMode ? "bg-[#0c1e19]" : "bg-gray-100"
+                }`}
+              >
+                NEXT_PUBLIC_KLIPY_API_KEY
+              </code>{" "}
+              to{" "}
+              <code
+                className={`px-1 py-[2px] rounded ${
+                  darkMode ? "bg-[#0c1e19]" : "bg-gray-100"
+                }`}
+              >
+                .env.local
+              </code>{" "}
+              to enable GIFs. Get a free key at klipy.com/developers
             </p>
           </div>
         ) : loading ? (
           <div className="grid grid-cols-2 gap-[8px]" aria-hidden>
             {Array.from({ length: 6 }).map((_, i) => (
-              <div key={i} className="h-[104px] rounded-lg bg-gray-100 animate-pulse" />
+              <div
+                key={i}
+                className={`h-[104px] rounded-lg animate-pulse ${
+                  darkMode ? "bg-[#1a3a31]" : "bg-gray-100"
+                }`}
+              />
             ))}
           </div>
         ) : error ? (
@@ -115,8 +152,18 @@ export default function GifPicker({ onSelect }) {
         )}
       </div>
 
-      <div className="px-[12px] py-[4px] border-t border-solid border-gray-100 flex items-center justify-end">
-        <span className="text-[10px] text-gray-300">Powered by KLIPY</span>
+      <div
+        className={`px-[12px] py-[4px] border-t border-solid flex items-center justify-end ${
+          darkMode ? "border-[#1b3a31]" : "border-gray-100"
+        }`}
+      >
+        <span
+          className={`text-[10px] ${
+            darkMode ? "text-emerald-200/40" : "text-gray-300"
+          }`}
+        >
+          Powered by KLIPY
+        </span>
       </div>
     </div>
   );

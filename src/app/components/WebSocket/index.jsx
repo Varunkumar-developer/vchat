@@ -92,25 +92,66 @@ export default function WebSocket() {
   const [error, setError] = useState(false);
 
   const [open, setOpen] = useState(false);
+  const [darkMode, setDarkMode] = useState(false);
+  const [activeUsers, setActiveUsers] = useState([]);
 
   useEffect(() => {
     setOpen(true);
+    setDarkMode(localStorage.getItem("vchat-theme") === "dark");
   }, []);
+
+  const toggleDarkMode = () => {
+    setDarkMode((prev) => {
+      const next = !prev;
+      localStorage.setItem("vchat-theme", next ? "dark" : "light");
+      return next;
+    });
+  };
   const [showEmoji, setShowEmoji] = useState(false);
   const [showGif, setShowGif] = useState(false);
   const [notificationsOn, setNotificationsOn] = useState(false);
+  const [showActiveList, setShowActiveList] = useState(false);
   const ref = useRef(null);
   const emojiWrapRef = useRef(null);
   const gifWrapRef = useRef(null);
+  const activeListRef = useRef(null);
   const notificationsRef = useRef(false);
+  const seenSentRef = useRef(new Set());
+  const chatContainerRef = useRef(null);
+  const messagesEndRef = useRef(null);
+  const isNearBottomRef = useRef(true);
+  const [showScrollDown, setShowScrollDown] = useState(false);
 
   const [reactionFor, setReactionFor] = useState(null);
   const [replyingTo, setReplyingTo] = useState(null);
+  const [typingUsers, setTypingUsers] = useState([]);
+  const typingTimeoutRef = useRef(null);
+  const remoteTypingTimersRef = useRef({});
+
+  const stopTyping = () => {
+    if (typingTimeoutRef.current) {
+      clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
+    }
+    socket.emit("typing", false);
+  };
 
   const handleInput = (e) => {
+    const val = e.target.value;
     ref.current.style.height = "auto";
     ref.current.style.height = ref.current.scrollHeight + "px";
-    setMessage(e.target.value);
+    setMessage(val);
+
+    if (!val.trim()) {
+      stopTyping();
+      return;
+    }
+
+    socket.emit("typing", true);
+    if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+    typingTimeoutRef.current = setTimeout(() => {
+      socket.emit("typing", false);
+    }, 2000);
   };
 
   console.log("message", messages);
@@ -187,8 +228,24 @@ export default function WebSocket() {
 
       setMessages((prev) => [
         ...prev,
-        { ...data, text, msgId, replyTo, reactions: {} },
+        {
+          ...data,
+          text,
+          msgId,
+          replyTo,
+          reactions: {},
+          delivered: false,
+          seenBy: [],
+        },
       ]);
+
+      if (data.user) {
+        setTypingUsers((prev) => prev.filter((u) => u !== data.user));
+      }
+
+      if (msgId && data.id !== socket.id) {
+        socket.emit("messageDelivered", { msgId });
+      }
 
       if (
         (document.hidden || !document.hasFocus()) &&
@@ -215,16 +272,109 @@ export default function WebSocket() {
       }
     });
 
+    socket.on("activeUsers", (users) => {
+      setActiveUsers(Array.isArray(users) ? users : []);
+    });
+
+    socket.on("userTyping", ({ user, isTyping } = {}) => {
+      if (!user) return;
+      if (remoteTypingTimersRef.current[user]) {
+        clearTimeout(remoteTypingTimersRef.current[user]);
+        delete remoteTypingTimersRef.current[user];
+      }
+      if (isTyping) {
+        setTypingUsers((prev) => (prev.includes(user) ? prev : [...prev, user]));
+        remoteTypingTimersRef.current[user] = setTimeout(() => {
+          setTypingUsers((prev) => prev.filter((u) => u !== user));
+          delete remoteTypingTimersRef.current[user];
+        }, 4000);
+      } else {
+        setTypingUsers((prev) => prev.filter((u) => u !== user));
+      }
+    });
+
+    socket.on("messageDelivered", ({ msgId } = {}) => {
+      if (!msgId) return;
+      setMessages((prev) =>
+        prev.map((m) => (m.msgId === msgId ? { ...m, delivered: true } : m)),
+      );
+    });
+
+    socket.on("messageSeen", ({ msgId, user } = {}) => {
+      if (!msgId || !user) return;
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.msgId !== msgId) return m;
+          const seenBy = m.seenBy || [];
+          if (seenBy.includes(user)) return { ...m, delivered: true };
+          return { ...m, delivered: true, seenBy: [...seenBy, user] };
+        }),
+      );
+    });
+
     return () => {
       socket.off("receiveMessage");
       socket.off("serverMessage");
       socket.off("userJoined");
+      socket.off("activeUsers");
+      socket.off("userTyping");
+      socket.off("messageDelivered");
+      socket.off("messageSeen");
     };
   }, []);
 
-  // ✅ Close pickers on outside click / Escape
+  const scrollToBottom = (behavior = "smooth") => {
+    messagesEndRef.current?.scrollIntoView({ behavior, block: "end" });
+  };
+
+  const handleChatScroll = () => {
+    const el = chatContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceFromBottom < 160;
+    isNearBottomRef.current = nearBottom;
+    setShowScrollDown(!nearBottom);
+  };
+
+  // ✅ Auto-scroll to bottom on new messages when near bottom or when user sends a message
   useEffect(() => {
-    if (!showEmoji && !showGif) return;
+    const lastMsg = messages[messages.length - 1];
+    if (isNearBottomRef.current || lastMsg?.id === socket.id) {
+      requestAnimationFrame(() => scrollToBottom("smooth"));
+    }
+  }, [messages.length, typingUsers.length]);
+
+  // ✅ Mark incoming messages as seen when user is joined & viewing the chat
+  useEffect(() => {
+    if (!joined) return;
+
+    const markVisibleMessagesSeen = () => {
+      if (document.hidden || !document.hasFocus()) return;
+      for (const msg of messages) {
+        if (
+          msg.msgId &&
+          msg.user !== "Server" &&
+          msg.id !== socket.id &&
+          !seenSentRef.current.has(msg.msgId)
+        ) {
+          seenSentRef.current.add(msg.msgId);
+          socket.emit("messageSeen", { msgId: msg.msgId });
+        }
+      }
+    };
+
+    markVisibleMessagesSeen();
+    window.addEventListener("focus", markVisibleMessagesSeen);
+    document.addEventListener("visibilitychange", markVisibleMessagesSeen);
+    return () => {
+      window.removeEventListener("focus", markVisibleMessagesSeen);
+      document.removeEventListener("visibilitychange", markVisibleMessagesSeen);
+    };
+  }, [messages, joined]);
+
+  // ✅ Close pickers & active list on outside click / Escape
+  useEffect(() => {
+    if (!showEmoji && !showGif && !showActiveList) return;
 
     const onPointerDown = (e) => {
       if (emojiWrapRef.current && !emojiWrapRef.current.contains(e.target)) {
@@ -233,11 +383,15 @@ export default function WebSocket() {
       if (gifWrapRef.current && !gifWrapRef.current.contains(e.target)) {
         setShowGif(false);
       }
+      if (activeListRef.current && !activeListRef.current.contains(e.target)) {
+        setShowActiveList(false);
+      }
     };
     const onKeyDown = (e) => {
       if (e.key === "Escape") {
         setShowEmoji(false);
         setShowGif(false);
+        setShowActiveList(false);
       }
     };
 
@@ -247,7 +401,7 @@ export default function WebSocket() {
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [showEmoji, showGif]);
+  }, [showEmoji, showGif, showActiveList]);
 
   // ✅ Join chat
   const joinChat = () => {
@@ -338,6 +492,7 @@ export default function WebSocket() {
     }
 
     socket.emit("chatMessage", `${payload}${MSG_ID_SEP}${makeMsgId()}`);
+    stopTyping();
     setMessage("");
     setReplyingTo(null);
 
@@ -353,6 +508,7 @@ export default function WebSocket() {
       "chatMessage",
       `${GIF_PREFIX}${url}${MSG_ID_SEP}${makeMsgId()}`,
     );
+    stopTyping();
     setShowGif(false);
     setReplyingTo(null);
   };
@@ -401,31 +557,163 @@ export default function WebSocket() {
 
   return (
     <>
-      <header className="p-[8px_16px] md:p-[8px_40px] bg-white border-b border-solid border-gray-100 h-[48px] flex items-center justify-between">
+      <header
+        className={`px-[16px] md:px-[40px] border-b border-solid h-[54px] flex items-center justify-between backdrop-blur-md transition-colors sticky top-0 z-30 ${
+          darkMode
+            ? "bg-[#0f241e]/95 border-[#1b3a31] text-emerald-50"
+            : "bg-white/90 border-gray-100 text-gray-900"
+        }`}
+      >
         <a
           href=""
-          className="font-bold flex items-start gap-[4px] text-md leading-none "
+          className="font-bold flex items-center gap-[6px] text-md leading-none"
         >
-          <span className="p-[2px_4px] bg-gray-50 rounded self-end">
-            {" "}
-            Vchat
+          <span className="p-[6px] rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white shadow-xs">
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="0 0 24 24"
+              fill="currentColor"
+              className="size-4"
+            >
+              <path
+                fillRule="evenodd"
+                d="M12 2.25c-2.429 0-4.817.178-7.152.521C2.87 3.061 1.5 4.795 1.5 6.741v6.018c0 1.946 1.37 3.68 3.348 3.97.877.129 1.761.234 2.652.316V21a.75.75 0 0 0 1.28.53l4.184-4.183a.39.39 0 0 1 .266-.112c2.006-.05 3.982-.22 5.922-.506 1.978-.29 3.348-2.023 3.348-3.97V6.741c0-1.947-1.37-3.68-3.348-3.97A49.145 49.145 0 0 0 12 2.25ZM8.25 8.625a1.125 1.125 0 1 0 0 2.25 1.125 1.125 0 0 0 0-2.25Zm2.625 1.125a1.125 1.125 0 1 1 2.25 0 1.125 1.125 0 0 1-2.25 0Zm4.875-1.125a1.125 1.125 0 1 0 0 2.25 1.125 1.125 0 0 0 0 2.25Z"
+                clipRule="evenodd"
+              />
+            </svg>
           </span>
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            viewBox="0 0 24 24"
-            fill="currentColor"
-            className="size-6"
-          >
-            <path
-              fillRule="evenodd"
-              d="M12 2.25c-2.429 0-4.817.178-7.152.521C2.87 3.061 1.5 4.795 1.5 6.741v6.018c0 1.946 1.37 3.68 3.348 3.97.877.129 1.761.234 2.652.316V21a.75.75 0 0 0 1.28.53l4.184-4.183a.39.39 0 0 1 .266-.112c2.006-.05 3.982-.22 5.922-.506 1.978-.29 3.348-2.023 3.348-3.97V6.741c0-1.947-1.37-3.68-3.348-3.97A49.145 49.145 0 0 0 12 2.25ZM8.25 8.625a1.125 1.125 0 1 0 0 2.25 1.125 1.125 0 0 0 0-2.25Zm2.625 1.125a1.125 1.125 0 1 1 2.25 0 1.125 1.125 0 0 1-2.25 0Zm4.875-1.125a1.125 1.125 0 1 0 0 2.25 1.125 1.125 0 0 0 0 2.25Z"
-              clipRule="evenodd"
-            />
-          </svg>
+          <span className="tracking-tight text-[15px]">Vchat</span>
         </a>
 
-        {/* Push notification toggle */}
-        <button
+        <div className="flex items-center gap-[8px]">
+          {/* Active users status + dropdown */}
+          <div ref={activeListRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setShowActiveList((v) => !v)}
+              title={
+                activeUsers.length > 0
+                  ? `Active: ${activeUsers.join(", ")}`
+                  : "No active users"
+              }
+              className={`flex items-center gap-[6px] px-[10px] py-[5px] rounded-full text-xs font-medium cursor-pointer transition-colors ${
+                darkMode
+                  ? "bg-[#16332b] text-emerald-100 hover:bg-[#1d4238] border border-solid border-[#234d41]"
+                  : "bg-gray-100 text-gray-700 hover:bg-gray-200"
+              }`}
+            >
+              <span className="w-[8px] h-[8px] rounded-full bg-green-500 animate-pulse" />
+              <span>{activeUsers.length} online</span>
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 20 20"
+                fill="currentColor"
+                className={`size-3.5 transition-transform ${showActiveList ? "rotate-180" : ""}`}
+              >
+                <path
+                  fillRule="evenodd"
+                  d="M5.22 8.22a.75.75 0 0 1 1.06 0L10 11.94l3.72-3.72a.75.75 0 1 1 1.06 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L5.22 9.28a.75.75 0 0 1 0-1.06Z"
+                  clipRule="evenodd"
+                />
+              </svg>
+            </button>
+
+            {showActiveList && (
+              <div
+                className={`absolute right-0 mt-[8px] w-[220px] rounded-xl shadow-lg border border-solid z-30 py-[6px] animate-fadeIn ${
+                  darkMode
+                    ? "bg-[#112822] border-[#1f4238] text-emerald-50"
+                    : "bg-white border-gray-100 text-gray-800"
+                }`}
+              >
+                <div
+                  className={`px-[12px] py-[6px] text-[11px] font-semibold uppercase tracking-wider border-b border-solid ${
+                    darkMode
+                      ? "border-[#1b3a31] text-emerald-300/60"
+                      : "border-gray-100 text-gray-500"
+                  }`}
+                >
+                  Active Users ({activeUsers.length})
+                </div>
+                {activeUsers.length === 0 ? (
+                  <p
+                    className={`px-[12px] py-[10px] text-xs ${
+                      darkMode ? "text-emerald-200/60" : "text-gray-500"
+                    }`}
+                  >
+                    No one is online yet
+                  </p>
+                ) : (
+                  <ul className="max-h-[220px] overflow-auto [scrollbar-width:thin] py-[4px]">
+                    {activeUsers.map((u) => (
+                      <li
+                        key={u}
+                        className={`flex items-center gap-[8px] px-[12px] py-[6px] text-xs ${
+                          darkMode ? "hover:bg-[#1a3a31]" : "hover:bg-gray-50"
+                        }`}
+                      >
+                        <span className="relative w-[22px] h-[22px] rounded-full bg-emerald-700 text-white font-bold grid place-items-center text-[10px] shrink-0">
+                          {u.charAt(0).toUpperCase()}
+                          <span className="absolute -bottom-[1px] -right-[1px] w-[7px] h-[7px] rounded-full bg-green-400 ring-2 ring-white" />
+                        </span>
+                        <span className="truncate font-medium">{u}</span>
+                        {u === username && (
+                          <span
+                            className={`ml-auto text-[10px] px-[5px] py-[1px] rounded ${
+                              darkMode
+                                ? "bg-[#1a3a31] text-emerald-200/80"
+                                : "bg-gray-100 text-gray-500"
+                            }`}
+                          >
+                            You
+                          </span>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Dark / Light mode toggle */}
+          <button
+            type="button"
+            title={darkMode ? "Switch to light mode" : "Switch to dark mode"}
+            onClick={toggleDarkMode}
+            className={`flex items-center gap-[4px] px-[10px] py-[5px] rounded-full text-xs font-medium cursor-pointer transition-colors ${
+              darkMode
+                ? "text-amber-300 bg-[#16332b] hover:bg-[#1d4238] border border-solid border-[#234d41]"
+                : "text-gray-700 bg-gray-100 hover:bg-gray-200"
+            }`}
+          >
+            {darkMode ? (
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 24 24"
+                fill="currentColor"
+                className="size-5"
+              >
+                <path d="M12 2.25a.75.75 0 0 1 .75.75v2.25a.75.75 0 0 1-1.5 0V3a.75.75 0 0 1 .75-.75ZM7.5 12a4.5 4.5 0 1 1 9 0 4.5 4.5 0 0 1-9 0ZM18.894 6.166a.75.75 0 0 0-1.06-1.06l-1.591 1.59a.75.75 0 1 0 1.06 1.061l1.591-1.59ZM21.75 12a.75.75 0 0 1-.75.75h-2.25a.75.75 0 0 1 0-1.5H21a.75.75 0 0 1 .75.75ZM17.834 18.894a.75.75 0 0 0 1.06-1.06l-1.59-1.591a.75.75 0 1 0-1.061 1.06l1.59 1.591ZM12 18a.75.75 0 0 1 .75.75V21a.75.75 0 0 1-1.5 0v-2.25A.75.75 0 0 1 12 18ZM7.758 17.303a.75.75 0 0 0-1.061-1.06l-1.591 1.59a.75.75 0 0 0 1.06 1.061l1.591-1.59ZM6 12a.75.75 0 0 1-.75.75H3a.75.75 0 0 1 0-1.5h2.25A.75.75 0 0 1 6 12ZM6.697 7.757a.75.75 0 0 0 1.06-1.06l-1.59-1.591a.75.75 0 0 0-1.061 1.06l1.59 1.591Z" />
+              </svg>
+            ) : (
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 24 24"
+                fill="currentColor"
+                className="size-5"
+              >
+                <path
+                  fillRule="evenodd"
+                  d="M9.528 1.718a.75.75 0 0 1 .162.819A8.97 8.97 0 0 0 9 6a9 9 0 0 0 9 9 8.97 8.97 0 0 0 3.463-.69.75.75 0 0 1 .981.98 10.503 10.503 0 0 1-9.694 6.46c-5.799 0-10.5-4.7-10.5-10.5 0-4.368 2.667-8.112 6.46-9.694a.75.75 0 0 1 .818.162Z"
+                  clipRule="evenodd"
+                />
+              </svg>
+            )}
+          </button>
+
+          {/* Push notification toggle */}
+          <button
           type="button"
           title={
             notificationsOn
@@ -435,8 +723,12 @@ export default function WebSocket() {
           onClick={toggleNotifications}
           className={`relative p-[6px] rounded-full cursor-pointer transition-colors ${
             notificationsOn
-              ? "text-green-600 bg-green-50 hover:bg-green-100"
-              : "text-gray-400 bg-gray-100 hover:bg-gray-200"
+              ? darkMode
+                ? "text-emerald-400 bg-[#16332b] hover:bg-[#1d4238] border border-solid border-[#234d41]"
+                : "text-green-600 bg-green-50 hover:bg-green-100"
+              : darkMode
+                ? "text-emerald-200/50 bg-[#16332b] hover:bg-[#1d4238] border border-solid border-[#234d41]"
+                : "text-gray-400 bg-gray-100 hover:bg-gray-200"
           }`}
         >
           {notificationsOn ? (
@@ -466,12 +758,67 @@ export default function WebSocket() {
             <span className="absolute top-[2px] right-[2px] w-[8px] h-[8px] bg-green-500 rounded-full ring-2 ring-white" />
           )}
         </button>
+        </div>
       </header>
 
       {/* Chat messages */}
-      <div className="bg-[url('/img/chat-bg.png')] bg-amber-50/10  bg-repeat bg-[length:200px]  flex flex-col h-[calc(100dvh-48px)]">
-        <div className="w-full flex flex-col grow relative h-full">
-          <div className="grow  rounded p-[16px_16px_80px_16px] md:p-[16px_40px_80px_40px] [scrollbar-width:thin] overflow-auto">
+      <div
+        className={`relative flex flex-col h-[calc(100dvh-54px)] transition-colors overflow-hidden ${
+          darkMode
+            ? "bg-[#0a1915] text-emerald-50"
+            : "bg-slate-50/80 text-gray-900"
+        }`}
+      >
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-0 bg-[url('/img/chat-bg.png')] bg-repeat bg-[length:220px] ${
+            darkMode ? "opacity-25 brightness-150" : "opacity-80"
+          }`}
+        />
+        <div className="w-full flex flex-col grow relative z-10 h-full min-h-0">
+          <div
+            ref={chatContainerRef}
+            onScroll={handleChatScroll}
+            className="grow rounded px-[14px] pt-[16px] pb-[20px] md:px-[40px] [scrollbar-width:thin] overflow-auto"
+          >
+            {messages.length === 0 && (
+              <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center px-4 animate-fadeIn">
+                <div
+                  className={`w-[52px] h-[52px] rounded-2xl grid place-items-center mb-[12px] shadow-xs ${
+                    darkMode
+                      ? "bg-[#112822] border border-[#1f4238] text-emerald-400"
+                      : "bg-white border border-gray-100 text-emerald-600"
+                  }`}
+                >
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="size-6"
+                  >
+                    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                  </svg>
+                </div>
+                <p
+                  className={`text-sm font-semibold ${
+                    darkMode ? "text-emerald-50" : "text-gray-700"
+                  }`}
+                >
+                  No messages yet
+                </p>
+                <p
+                  className={`text-xs mt-[4px] ${
+                    darkMode ? "text-emerald-200/60" : "text-gray-500"
+                  }`}
+                >
+                  Say hello or send a GIF to start the conversation!
+                </p>
+              </div>
+            )}
             {messages.map((msg, index) => {
               console.log(
                 "msg.id === socket.id",
@@ -487,7 +834,11 @@ export default function WebSocket() {
                 return (
                   <p
                     key={index}
-                    className="text-center text-xs italic text-gray-500 bg-gray-100 px-3 py-1 rounded w-fit mx-auto animate-fadeIn my-[16px]"
+                    className={`text-center text-xs italic px-3 py-1 rounded-full w-fit mx-auto animate-fadeIn my-[16px] ${
+                      darkMode
+                        ? "text-emerald-200/80 bg-[#112822]/90 border border-solid border-[#1f4238]"
+                        : "text-gray-500 bg-gray-100"
+                    }`}
                   >
                     {msg.text}
                   </p>
@@ -501,22 +852,27 @@ export default function WebSocket() {
               return (
                 <div
                   key={index}
-                  className={`relative flex items-start gap-[6px]  ${
-                    isMe
-                      ? `ms-auto flex-row-reverse mb-[4px] ${
-                          isGif ? "max-w-[70%]" : "max-w-[50%]"
-                        }`
-                      : `me-auto mb-[16px] ${isGif ? "max-w-[70%]" : "max-w-[50%]"}`
+                  className={`relative flex items-start gap-[8px] max-w-[82%] sm:max-w-[65%] ${
+                    isMe ? "ms-auto flex-row-reverse mb-[8px]" : "me-auto mb-[14px]"
                   }`}
                 >
                   {/* Avatar */}
                   <span
-                    className={`w-[24px] h-[24px] min-w-[24px] text-xs leading-none font-bold text-white bg-gray-700 grid place-items-center rounded-full ${isMe ? "hidden" : "block"}`}
+                    className={`w-[28px] h-[28px] min-w-[28px] text-xs leading-none font-bold text-white bg-gradient-to-br from-slate-600 to-slate-800 grid place-items-center rounded-full shadow-xs ${isMe ? "hidden" : "block mt-[18px]"}`}
                   >
                     {msg.user?.charAt(0).toUpperCase()}
                   </span>
 
                   <div className="flex flex-col min-w-0">
+                    {!isMe && msg.user && (
+                      <span
+                        className={`text-[11px] font-semibold mb-[3px] px-[2px] ${
+                          darkMode ? "text-gray-400" : "text-gray-500"
+                        }`}
+                      >
+                        {msg.user}
+                      </span>
+                    )}
                     {/* Bubble + reaction trigger */}
                     <div className="flex items-center gap-[4px] group min-w-0">
                       {isMe ? (
@@ -588,18 +944,30 @@ export default function WebSocket() {
                         />
                       ) : (
                         <div
-                          className={`p-[4px_16px] text-sm break-words ${
+                          className={`px-[14px] py-[8px] text-sm break-words shadow-xs leading-relaxed ${
                             isMe
-                              ? "bg-green-200 rounded-[8px_0_8px_8px]"
-                              : "bg-yellow-50 rounded-[0px_8px_8px_8px]"
+                              ? darkMode
+                                ? "bg-gradient-to-br from-emerald-600 to-teal-700 text-white rounded-2xl rounded-tr-xs"
+                                : "bg-gradient-to-br from-emerald-500 to-teal-600 text-white rounded-2xl rounded-tr-xs"
+                              : darkMode
+                                ? "bg-[#163129] text-emerald-50 border border-solid border-[#21473c] rounded-2xl rounded-tl-xs"
+                                : "bg-white text-gray-900 border border-solid border-gray-100 rounded-2xl rounded-tl-xs"
                           }`}
                         >
                           {msg.replyTo && (
-                            <div className="border-l-[3px] border-solid border-gray-400 pl-[8px] py-[2px] my-[4px] opacity-80">
-                              <span className="block text-xs font-semibold text-gray-700 leading-snug">
+                            <div
+                              className={`border-l-[3px] border-solid pl-[8px] py-[3px] my-[4px] rounded-r text-xs ${
+                                isMe
+                                  ? "border-white/60 bg-black/15 text-white/90"
+                                  : darkMode
+                                    ? "border-emerald-400 bg-[#0d201a] text-emerald-100/85"
+                                    : "border-emerald-500 bg-gray-50 text-gray-600"
+                              }`}
+                            >
+                              <span className="block font-semibold leading-snug">
                                 {msg.replyTo.user}
                               </span>
-                              <span className="block text-xs text-gray-600 truncate max-w-[240px]">
+                              <span className="block opacity-85 truncate max-w-[240px]">
                                 {msg.replyTo.snippet}
                               </span>
                             </div>
@@ -665,6 +1033,70 @@ export default function WebSocket() {
                       )}
                     </div>
 
+                    {/* Delivery ticks & Seen by */}
+                    {isMe && (
+                      <div className="flex items-center justify-end gap-[5px] mt-[3px] text-[10px] leading-none">
+                        {msg.seenBy?.length > 0 && (
+                          <span
+                            title={`Seen by ${msg.seenBy.join(", ")}`}
+                            className={
+                              darkMode ? "text-gray-400" : "text-gray-500"
+                            }
+                          >
+                            Seen by{" "}
+                            {msg.seenBy.length > 2
+                              ? `${msg.seenBy.slice(0, 2).join(", ")} +${msg.seenBy.length - 2}`
+                              : msg.seenBy.join(", ")}
+                          </span>
+                        )}
+                        <span
+                          title={
+                            msg.seenBy?.length > 0
+                              ? `Seen by ${msg.seenBy.join(", ")}`
+                              : msg.delivered
+                                ? "Delivered"
+                                : "Sent"
+                          }
+                          className={`inline-flex items-center ${
+                            msg.seenBy?.length > 0
+                              ? "text-sky-500"
+                              : darkMode
+                                ? "text-gray-400"
+                                : "text-gray-400"
+                          }`}
+                        >
+                          {msg.delivered || msg.seenBy?.length > 0 ? (
+                            <svg
+                              xmlns="http://www.w3.org/2000/svg"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="2.3"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              className="size-3.5"
+                            >
+                              <path d="M18 6 7 17l-5-5" />
+                              <path d="m22 10-7.5 7.5L13 16" />
+                            </svg>
+                          ) : (
+                            <svg
+                              xmlns="http://www.w3.org/2000/svg"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="2.3"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              className="size-3.5"
+                            >
+                              <path d="M20 6 9 17l-5-5" />
+                            </svg>
+                          )}
+                        </span>
+                      </div>
+                    )}
+
                     {/* Reaction chips */}
                     {hasReactions && (
                       <div
@@ -680,8 +1112,12 @@ export default function WebSocket() {
                             onClick={() => toggleReaction(msg, emoji)}
                             className={`text-xs leading-none px-[6px] py-[3px] rounded-full cursor-pointer border border-solid transition-colors ${
                               users.includes(username)
-                                ? "bg-blue-50 border-blue-300"
-                                : "bg-white border-gray-200 hover:bg-gray-50"
+                                ? darkMode
+                                  ? "bg-emerald-900/80 border-emerald-600 text-emerald-100"
+                                  : "bg-blue-50 border-blue-300"
+                                : darkMode
+                                  ? "bg-[#112822] border-[#1f4238] text-emerald-100 hover:bg-[#1a3a31]"
+                                  : "bg-white border-gray-200 hover:bg-gray-50"
                             }`}
                           >
                             {emoji}
@@ -695,9 +1131,11 @@ export default function WebSocket() {
                     {reactionFor === index && (
                       <div
                         data-reaction-popover
-                        className={`absolute z-20 bottom-full mb-[6px] flex items-center gap-[2px] bg-white shadow-lg border border-solid border-gray-100 rounded-full p-[4px_8px] animate-fadeIn ${
-                          isMe ? "right-6" : "left-6"
-                        }`}
+                        className={`absolute z-20 bottom-full mb-[6px] flex items-center gap-[2px] shadow-lg border border-solid rounded-full p-[4px_8px] animate-fadeIn ${
+                          darkMode
+                            ? "bg-[#112822] border-[#1f4238]"
+                            : "bg-white border-gray-100"
+                        } ${isMe ? "right-6" : "left-6"}`}
                       >
                         {QUICK_REACTIONS.map((emoji) => {
                           const mine = reactions[emoji]?.includes(username);
@@ -708,8 +1146,12 @@ export default function WebSocket() {
                               onClick={() => toggleReaction(msg, emoji)}
                               className={`text-lg leading-none p-[4px] rounded-full cursor-pointer transition-transform hover:scale-125 ${
                                 mine
-                                  ? "bg-blue-50 scale-110"
-                                  : "hover:bg-gray-100"
+                                  ? darkMode
+                                    ? "bg-emerald-800/80 scale-110"
+                                    : "bg-blue-50 scale-110"
+                                  : darkMode
+                                    ? "hover:bg-[#1a3a31]"
+                                    : "hover:bg-gray-100"
                               }`}
                             >
                               {emoji}
@@ -722,18 +1164,64 @@ export default function WebSocket() {
                 </div>
               );
             })}
+            <div ref={messagesEndRef} />
           </div>
 
+          {showScrollDown && (
+            <button
+              type="button"
+              title="Scroll to latest"
+              onClick={() => scrollToBottom("smooth")}
+              className={`absolute bottom-[86px] right-[24px] z-20 p-[8px] rounded-full shadow-md border border-solid cursor-pointer transition-all animate-fadeIn ${
+                darkMode
+                  ? "bg-[#112822] border-[#1f4238] text-emerald-100 hover:bg-[#1a3a31]"
+                  : "bg-white border-gray-200 text-gray-700 hover:bg-gray-50"
+              }`}
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="size-4"
+              >
+                <path d="M12 5v14" />
+                <path d="m19 12-7 7-7-7" />
+              </svg>
+            </button>
+          )}
+
           {/* Input */}
-          <div className="p-[16px] w-full max-w-[75%] mx-auto ">
+          <div className="px-[12px] sm:px-[16px] pb-[14px] pt-[6px] w-full max-w-3xl mx-auto">
             {/* Reply preview */}
             {replyingTo && (
-              <div className="mx-auto mb-[6px] bg-white shadow-sm rounded-2xl px-[12px] py-[8px] flex items-center gap-[8px] w-full md:max-w-[calc(100%-56px)] animate-fadeIn">
-                <div className="flex-1 min-w-0 border-l-[3px] border-solid border-gray-300 pl-[10px]">
-                  <p className="text-xs font-semibold text-gray-700 leading-snug">
+              <div
+                className={`mx-auto mb-[6px] shadow-sm rounded-2xl px-[12px] py-[8px] flex items-center gap-[8px] w-full md:max-w-[calc(100%-56px)] animate-fadeIn ${
+                  darkMode
+                    ? "bg-[#112822] border border-solid border-[#1f4238] text-emerald-50"
+                    : "bg-white"
+                }`}
+              >
+                <div
+                  className={`flex-1 min-w-0 border-l-[3px] border-solid pl-[10px] ${
+                    darkMode ? "border-emerald-500" : "border-gray-300"
+                  }`}
+                >
+                  <p
+                    className={`text-xs font-semibold leading-snug ${
+                      darkMode ? "text-emerald-200" : "text-gray-700"
+                    }`}
+                  >
                     Replying to {replyingTo.user}
                   </p>
-                  <p className="text-xs text-gray-500 truncate">
+                  <p
+                    className={`text-xs truncate ${
+                      darkMode ? "text-emerald-200/70" : "text-gray-500"
+                    }`}
+                  >
                     {replyingTo.snippet}
                   </p>
                 </div>
@@ -741,7 +1229,11 @@ export default function WebSocket() {
                   type="button"
                   title="Cancel reply"
                   onClick={() => setReplyingTo(null)}
-                  className="shrink-0 p-[4px] rounded-full cursor-pointer text-gray-400 hover:bg-gray-100 hover:text-gray-600 transition-colors"
+                  className={`shrink-0 p-[4px] rounded-full cursor-pointer transition-colors ${
+                    darkMode
+                      ? "text-emerald-200/70 hover:bg-[#1a3a31] hover:text-emerald-50"
+                      : "text-gray-400 hover:bg-gray-100 hover:text-gray-600"
+                  }`}
                 >
                   <svg
                     xmlns="http://www.w3.org/2000/svg"
@@ -760,7 +1252,33 @@ export default function WebSocket() {
               </div>
             )}
 
-            <div className="mx-auto shadow-sm rounded-4xl flex items-center gap-[8px] bg-white w-full p-[4px_16px]">
+            {typingUsers.length > 0 && (
+              <div
+                className={`inline-flex items-center gap-[8px] text-xs px-[12px] py-[6px] mb-[6px] rounded-full shadow-xs animate-fadeIn ${
+                  darkMode
+                    ? "bg-[#112822] text-emerald-100 border border-solid border-[#1f4238]"
+                    : "bg-white text-gray-600 border border-solid border-gray-100"
+                }`}
+              >
+                <span className="flex items-center gap-[3px]">
+                  <span className="w-[5px] h-[5px] rounded-full bg-current animate-bounce [animation-delay:-0.3s]" />
+                  <span className="w-[5px] h-[5px] rounded-full bg-current animate-bounce [animation-delay:-0.15s]" />
+                  <span className="w-[5px] h-[5px] rounded-full bg-current animate-bounce" />
+                </span>
+                <span className="italic">
+                  {typingUsers.length === 1
+                    ? `${typingUsers[0]} is typing...`
+                    : `${typingUsers.join(", ")} are typing...`}
+                </span>
+              </div>
+            )}
+            <div
+              className={`mx-auto shadow-sm rounded-4xl flex items-center gap-[8px] w-full p-[4px_16px] transition-colors ${
+                darkMode
+                  ? "bg-[#112822] border border-solid border-[#1f4238]"
+                  : "bg-white border border-solid border-gray-100"
+              }`}
+            >
               {/* Emoji picker */}
               <div ref={emojiWrapRef} className="relative flex items-center">
                 <button
@@ -773,7 +1291,9 @@ export default function WebSocket() {
                   className={`p-[6px] rounded-full cursor-pointer grid place-items-center transition-colors ${
                     showEmoji
                       ? "bg-yellow-100 text-yellow-600"
-                      : "bg-gray-100 hover:bg-gray-200 text-gray-500"
+                      : darkMode
+                        ? "bg-[#193830] hover:bg-[#214a40] text-emerald-200"
+                        : "bg-gray-100 hover:bg-gray-200 text-gray-500"
                   }`}
                 >
                   <svg
@@ -793,7 +1313,9 @@ export default function WebSocket() {
                   </svg>
                 </button>
 
-                {showEmoji && <EmojiPicker onSelect={insertEmoji} />}
+                {showEmoji && (
+                  <EmojiPicker onSelect={insertEmoji} darkMode={darkMode} />
+                )}
               </div>
               <textarea
                 ref={ref}
@@ -803,7 +1325,8 @@ export default function WebSocket() {
                 onKeyDown={handleKeyDown}
                 onChange={handleInput}
                 className={`px-[16px] min-h-[40px] max-h-[100px] resize-none outline-none overflow-auto 
-  [scrollbar-width:thin] block w-full text-sm py-[10px] 
+  [scrollbar-width:thin] block w-full text-sm py-[10px] bg-transparent 
+  ${darkMode ? "text-emerald-50 placeholder-emerald-200/40" : "text-gray-900 placeholder-gray-400"}
   ${!message ? "!h-[40px]" : "leading-normal"}`}
               />
 
@@ -819,20 +1342,27 @@ export default function WebSocket() {
                   className={`p-[6px] rounded-full cursor-pointer grid place-items-center text-[10px] font-extrabold tracking-tight transition-colors ${
                     showGif
                       ? "bg-purple-100 text-purple-600"
-                      : "bg-gray-100 hover:bg-gray-200 text-gray-500"
+                      : darkMode
+                        ? "bg-[#193830] hover:bg-[#214a40] text-emerald-200"
+                        : "bg-gray-100 hover:bg-gray-200 text-gray-500"
                   }`}
                 >
                   GIF
                 </button>
 
-                {showGif && <GifPicker onSelect={sendGif} />}
+                {showGif && <GifPicker onSelect={sendGif} darkMode={darkMode} />}
               </div>
 
               <button
                 onClick={sendMessage}
                 disabled={!message.trim()}
-                className={`p-[10px] hover:bg-gray-200 bg-gray-100 cursor-pointer rounded-full  grid place-items-center
-  ${!message.trim() ? "opacity-50 cursor-not-allowed" : ""}`}
+                className={`p-[9px] rounded-full grid place-items-center transition-all ${
+                  message.trim()
+                    ? "bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer shadow-xs"
+                    : darkMode
+                      ? "bg-[#193830] text-emerald-200/40 opacity-60 cursor-not-allowed"
+                      : "bg-gray-100 text-gray-400 opacity-60 cursor-not-allowed"
+                }`}
               >
                 <svg
                   xmlns="http://www.w3.org/2000/svg"
@@ -864,14 +1394,24 @@ export default function WebSocket() {
           <div className="flex min-h-full items-end justify-center p-4 text-center sm:items-center sm:p-0">
             <DialogPanel
               transition
-              className="relative transform overflow-hidden rounded-lg bg-white text-left shadow-xl transition-all data-closed:translate-y-4 data-closed:opacity-0 data-enter:duration-300 data-enter:ease-out data-leave:duration-200 data-leave:ease-in sm:my-8 w-full sm:max-w-lg data-closed:sm:translate-y-0 data-closed:sm:scale-95"
+              className={`relative transform overflow-hidden rounded-lg text-left shadow-xl transition-all data-closed:translate-y-4 data-closed:opacity-0 data-enter:duration-300 data-enter:ease-out data-leave:duration-200 data-leave:ease-in sm:my-8 w-full sm:max-w-lg data-closed:sm:translate-y-0 data-closed:sm:scale-95 ${
+                darkMode
+                  ? "bg-[#112822] border border-solid border-[#1f4238] text-emerald-50"
+                  : "bg-white text-gray-900"
+              }`}
             >
-              <div className="bg-white px-4 pt-5 pb-4 sm:p-6 sm:pb-4">
+              <div
+                className={`px-4 pt-5 pb-4 sm:p-6 sm:pb-4 ${
+                  darkMode ? "bg-[#112822]" : "bg-white"
+                }`}
+              >
                 <div className="sm:flex sm:items-start">
                   <div className="mt-3 w-full text-center sm:mt-0 sm:text-left">
                     <DialogTitle
                       as="h3"
-                      className="text-base font-semibold text-gray-900"
+                      className={`text-base font-semibold ${
+                        darkMode ? "text-emerald-50" : "text-gray-900"
+                      }`}
                     >
                       Join Chat
                     </DialogTitle>
@@ -882,7 +1422,11 @@ export default function WebSocket() {
                         value={username}
                         onChange={(e) => setUsername(e.target.value)}
                         onKeyDown={handleUsernameKeyDown}
-                        className={` ${error && !username.trim() ? "border-red-300" : "border-gray-100 "} border border-solid w-full block rounded h-[40px] outline-none px-[16px] text-sm`}
+                        className={`${error && !username.trim() ? "border-red-400" : darkMode ? "border-[#1f4238]" : "border-gray-100"} ${
+                          darkMode
+                            ? "bg-[#0a1915] text-emerald-50 placeholder-emerald-200/40"
+                            : "bg-white text-gray-900"
+                        } border border-solid w-full block rounded h-[40px] outline-none px-[16px] text-sm`}
                       />
                       {error && !username.trim() && (
                         <p className="text-xs text-red-500 mt-[6px]">
@@ -893,11 +1437,21 @@ export default function WebSocket() {
                   </div>
                 </div>
               </div>
-              <div className=" bg-[url('/img/chat-bg.png')] bg-amber-50/10  bg-repeat bg-[length:200px]  px-4 py-3 sm:flex sm:flex-row-reverse sm:px-6 border-t border-solid border-gray-100">
+              <div
+                className={`bg-[url('/img/chat-bg.png')] bg-repeat bg-[length:200px] px-4 py-3 sm:flex sm:flex-row-reverse sm:px-6 border-t border-solid ${
+                  darkMode
+                    ? "bg-[#0a1915] border-[#1b3a31]"
+                    : "bg-amber-50/10 border-gray-100"
+                }`}
+              >
                 <button
                   type="button"
                   onClick={() => joinChat()}
-                  className={`mt-3 outline-none hover:text-white hover:bg-gray-950 inline-flex w-full justify-center cursor-pointer rounded-md bg-white px-[32px] py-2 text-sm font-medium text-gray-900 shadow-xs inset-ring inset-ring-gray-300 hover:inset-ring-gray-950 transition-all duration-200 sm:mt-0 sm:w-auto ${username ? "opacity-100" : "opacity-80"} `}
+                  className={`mt-3 outline-none inline-flex w-full justify-center cursor-pointer rounded-md px-[32px] py-2 text-sm font-medium shadow-xs transition-all duration-200 sm:mt-0 sm:w-auto ${
+                    darkMode
+                      ? "bg-emerald-600 text-white hover:bg-emerald-500"
+                      : "bg-white text-gray-900 inset-ring inset-ring-gray-300 hover:text-white hover:bg-gray-950 hover:inset-ring-gray-950"
+                  } ${username ? "opacity-100" : "opacity-80"}`}
                 >
                   Join
                 </button>

@@ -6,7 +6,9 @@
 
 import { io } from "socket.io-client";
 
-const socket = io("https://vchat-backend-71gj.onrender.com/");
+const socket = io(
+  process.env.NEXT_PUBLIC_BACKEND_URL || "https://vchat-backend-71gj.onrender.com/",
+);
 
 export default socket;
 
