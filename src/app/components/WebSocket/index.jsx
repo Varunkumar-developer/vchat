@@ -90,7 +90,11 @@ export default function WebSocket() {
   const [messages, setMessages] = useState([]);
   const [error, setError] = useState(false);
 
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    setOpen(true);
+  }, []);
   const [showEmoji, setShowEmoji] = useState(false);
   const [showGif, setShowGif] = useState(false);
   const [notificationsOn, setNotificationsOn] = useState(false);
@@ -184,7 +188,12 @@ export default function WebSocket() {
         { ...data, text, msgId, replyTo, reactions: {} },
       ]);
 
-      if (document.hidden && data.user && text && data.id !== socket.id) {
+      if (
+        (document.hidden || !document.hasFocus()) &&
+        data.user &&
+        text &&
+        data.id !== socket.id
+      ) {
         showNotification(`New message from ${data.user}`, {
           body: isGifMessage(text) ? "Sent a GIF" : text,
         });
@@ -195,9 +204,19 @@ export default function WebSocket() {
       setMessages((prev) => [...prev, { user: "Server", text: msg }]);
     });
 
+    socket.on("userJoined", ({ user } = {}) => {
+      if ((document.hidden || !document.hasFocus()) && user) {
+        showNotification("User joined", {
+          body: `${user} joined the chat`,
+          tag: "vchat-join",
+        });
+      }
+    });
+
     return () => {
       socket.off("receiveMessage");
       socket.off("serverMessage");
+      socket.off("userJoined");
     };
   }, []);
 
@@ -738,10 +757,7 @@ export default function WebSocket() {
               </div>
             )}
 
-            <div
-              className="mx-auto shadow-sm rounded-4xl
-             flex items-center gap-[8px] bg-white w-full p-[4px_16px]"
-            >
+            <div className="mx-auto shadow-sm rounded-4xl flex items-center gap-[8px] bg-white w-full p-[4px_16px]">
               {/* Emoji picker */}
               <div ref={emojiWrapRef} className="relative flex items-center">
                 <button

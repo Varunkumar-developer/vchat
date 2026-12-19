@@ -51,10 +51,8 @@ export async function showNotification(title, options = {}) {
 
   try {
     if ("serviceWorker" in navigator) {
-      const reg =
-        (await navigator.serviceWorker.getRegistration()) ||
-        (await navigator.serviceWorker.ready.catch(() => null));
-      if (reg) {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg?.active) {
         await reg.showNotification(title, payload);
         return;
       }
@@ -63,5 +61,9 @@ export async function showNotification(title, options = {}) {
     // fall through to constructor
   }
 
-  new Notification(title, payload);
+  try {
+    new Notification(title, payload);
+  } catch {
+    // ignore if Notification constructor is unsupported (e.g. mobile browsers)
+  }
 }
