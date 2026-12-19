@@ -174,13 +174,20 @@ export default function WebSocket() {
   const [typingUsers, setTypingUsers] = useState([]);
   const typingTimeoutRef = useRef(null);
   const remoteTypingTimersRef = useRef({});
+  const joinedRef = useRef(false);
+  const usernameRef = useRef("");
+
+  useEffect(() => {
+    joinedRef.current = joined;
+    usernameRef.current = username;
+  }, [joined, username]);
 
   const stopTyping = () => {
     if (typingTimeoutRef.current) {
       clearTimeout(typingTimeoutRef.current);
       typingTimeoutRef.current = null;
     }
-    socket.emit("typing", false);
+    socket.emit("typing", { user: usernameRef.current, isTyping: false });
   };
 
   const handleInput = (e) => {
@@ -194,11 +201,11 @@ export default function WebSocket() {
       return;
     }
 
-    socket.emit("typing", true);
+    socket.emit("typing", { user: usernameRef.current, isTyping: true });
     if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
     typingTimeoutRef.current = setTimeout(() => {
-      socket.emit("typing", false);
-    }, 2000);
+      socket.emit("typing", { user: usernameRef.current, isTyping: false });
+    }, 4000);
   };
 
   console.log("message", messages);
@@ -210,6 +217,12 @@ export default function WebSocket() {
       notificationsRef.current = enabled;
       setNotificationsOn(enabled);
       if (enabled) subscribeToPush();
+    });
+
+    socket.on("connect", () => {
+      if (joinedRef.current && usernameRef.current.trim()) {
+        socket.emit("join", usernameRef.current.trim());
+      }
     });
 
     socket.on("receiveMessage", (data) => {
@@ -328,7 +341,7 @@ export default function WebSocket() {
     });
 
     socket.on("userTyping", ({ user, isTyping } = {}) => {
-      if (!user) return;
+      if (!user || user === usernameRef.current.trim()) return;
       if (remoteTypingTimersRef.current[user]) {
         clearTimeout(remoteTypingTimersRef.current[user]);
         delete remoteTypingTimersRef.current[user];
@@ -338,7 +351,7 @@ export default function WebSocket() {
         remoteTypingTimersRef.current[user] = setTimeout(() => {
           setTypingUsers((prev) => prev.filter((u) => u !== user));
           delete remoteTypingTimersRef.current[user];
-        }, 4000);
+        }, 6000);
       } else {
         setTypingUsers((prev) => prev.filter((u) => u !== user));
       }
@@ -364,6 +377,7 @@ export default function WebSocket() {
     });
 
     return () => {
+      socket.off("connect");
       socket.off("receiveMessage");
       socket.off("serverMessage");
       socket.off("userJoined");
@@ -719,6 +733,13 @@ export default function WebSocket() {
             </svg>
           </span>
           <span className="tracking-tight text-[15px]">Vchat</span>
+          {typingUsers.length > 0 && (
+            <span className="ml-[6px] text-[11px] font-medium text-emerald-500 animate-pulse">
+              {typingUsers.length === 1
+                ? `${typingUsers[0]} is typing...`
+                : `${typingUsers.length} typing...`}
+            </span>
+          )}
         </a>
 
         <div className="flex items-center gap-[8px]">
