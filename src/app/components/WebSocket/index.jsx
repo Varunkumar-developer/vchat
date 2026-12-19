@@ -10,6 +10,7 @@ import {
   isNotificationEnabled,
   setNotificationEnabled,
   showNotification,
+  subscribeToPush,
 } from "@/lib/notifications";
 import {
   Dialog,
@@ -120,6 +121,7 @@ export default function WebSocket() {
       const enabled = isNotificationEnabled();
       notificationsRef.current = enabled;
       setNotificationsOn(enabled);
+      if (enabled) subscribeToPush();
     });
 
     socket.on("receiveMessage", (data) => {
@@ -389,6 +391,7 @@ export default function WebSocket() {
       setNotificationEnabled(true);
       setNotificationsOn(true);
       notificationsRef.current = true;
+      subscribeToPush();
       showNotification("Push notifications enabled", {
         body: "You'll be notified when new messages arrive.",
         tag: "vchat-test",
