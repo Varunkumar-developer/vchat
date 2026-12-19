@@ -24,11 +24,49 @@ const REPLY_PREFIX = "reply:";
 const QUICK_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 
 const GIF_PREFIX = "gif:";
+const IMG_PREFIX = "img:";
 
 const isGifMessage = (text) =>
   typeof text === "string" && text.startsWith(GIF_PREFIX);
 
 const getGifUrl = (text) => text.slice(GIF_PREFIX.length);
+
+const isImageMessage = (text) =>
+  typeof text === "string" && text.startsWith(IMG_PREFIX);
+
+const getImageUrl = (text) => text.slice(IMG_PREFIX.length);
+
+// Compresses an HTMLImageElement or HTMLVideoElement onto a canvas as JPEG
+const renderToCompressedDataUrl = (source, srcWidth, srcHeight, maxDim = 1024, quality = 0.78) => {
+  const scale = Math.min(1, maxDim / Math.max(srcWidth, srcHeight));
+  const width = Math.max(1, Math.round(srcWidth * scale));
+  const height = Math.max(1, Math.round(srcHeight * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(source, 0, 0, width, height);
+  return canvas.toDataURL("image/jpeg", quality);
+};
+
+const compressImageFile = (file, maxDim = 1024, quality = 0.78) =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          resolve(renderToCompressedDataUrl(img, img.naturalWidth, img.naturalHeight, maxDim, quality));
+        } catch (err) {
+          reject(err);
+        }
+      };
+      img.onerror = reject;
+      img.src = reader.result;
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
 
 // Zero-width space — keeps the message id invisible if ever rendered raw
 const MSG_ID_SEP = "\u200b";
@@ -52,6 +90,7 @@ const parseIncoming = (raw) => {
 // Shortened preview of a quoted message for reply metadata / chips
 const makeQuoteSnippet = (text) => {
   if (isGifMessage(text)) return "GIF";
+  if (isImageMessage(text)) return "📷 Photo";
   const clean = String(text ?? "")
     .replace(/\s+/g, " ")
     .trim();
@@ -121,6 +160,14 @@ export default function WebSocket() {
   const messagesEndRef = useRef(null);
   const isNearBottomRef = useRef(true);
   const [showScrollDown, setShowScrollDown] = useState(false);
+  const fileInputRef = useRef(null);
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [cameraError, setCameraError] = useState("");
+  const [capturedPhoto, setCapturedPhoto] = useState("");
+  const [facingMode, setFacingMode] = useState("user");
+  const [previewImage, setPreviewImage] = useState("");
 
   const [reactionFor, setReactionFor] = useState(null);
   const [replyingTo, setReplyingTo] = useState(null);
@@ -254,7 +301,11 @@ export default function WebSocket() {
         data.id !== socket.id
       ) {
         showNotification(`New message from ${data.user}`, {
-          body: isGifMessage(text) ? "Sent a GIF" : text,
+          body: isGifMessage(text)
+            ? "Sent a GIF"
+            : isImageMessage(text)
+              ? "Sent a photo"
+              : text,
         });
       }
     });
@@ -511,6 +562,91 @@ export default function WebSocket() {
     stopTyping();
     setShowGif(false);
     setReplyingTo(null);
+  };
+
+  // ✅ Send compressed photo over Socket.IO
+  const sendPhotoDataUrl = (dataUrl) => {
+    if (!dataUrl) return;
+    socket.emit(
+      "chatMessage",
+      `${IMG_PREFIX}${dataUrl}${MSG_ID_SEP}${makeMsgId()}`,
+    );
+    stopTyping();
+    setReplyingTo(null);
+  };
+
+  const handlePhotoFileChange = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const compressed = await compressImageFile(file);
+      sendPhotoDataUrl(compressed);
+    } catch {
+      // ignore unreadable image
+    }
+  };
+
+  const stopCamera = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  };
+
+  const startCamera = async (mode = facingMode) => {
+    stopCamera();
+    setCameraError("");
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices?.getUserMedia
+    ) {
+      setCameraError("Camera is not supported in this browser (HTTPS required).");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: mode },
+        audio: false,
+      });
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+      }
+    } catch {
+      setCameraError("Unable to access camera. Check camera permissions.");
+    }
+  };
+
+  useEffect(() => {
+    if (!cameraOpen || capturedPhoto) {
+      stopCamera();
+      return;
+    }
+    startCamera(facingMode);
+    return () => stopCamera();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cameraOpen, facingMode, capturedPhoto]);
+
+  const captureFromCamera = () => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) return;
+    const dataUrl = renderToCompressedDataUrl(
+      video,
+      video.videoWidth,
+      video.videoHeight,
+    );
+    setCapturedPhoto(dataUrl);
+  };
+
+  const closeCameraModal = () => {
+    stopCamera();
+    setCameraOpen(false);
+    setCapturedPhoto("");
+    setCameraError("");
   };
 
   // ✅ Insert emoji at cursor position
@@ -828,6 +964,7 @@ export default function WebSocket() {
               );
               const isMe = msg.id === socket.id;
               const isGif = isGifMessage(msg.text);
+              const isImage = isImageMessage(msg.text);
 
               // ✅ Server/System message
               if (msg.user === "Server") {
@@ -936,10 +1073,26 @@ export default function WebSocket() {
                         <img
                           src={getGifUrl(msg.text)}
                           alt="GIF"
+                          onLoad={() => {
+                            if (isNearBottomRef.current) scrollToBottom("smooth");
+                          }}
                           className={`rounded-lg max-h-[220px] w-auto animate-fadeIn ${
                             isMe
                               ? "rounded-[8px_0_8px_8px]"
                               : "rounded-[0px_8px_8px_8px]"
+                          }`}
+                        />
+                      ) : isImage ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          src={getImageUrl(msg.text)}
+                          alt="Shared photo"
+                          onClick={() => setPreviewImage(getImageUrl(msg.text))}
+                          onLoad={() => {
+                            if (isNearBottomRef.current) scrollToBottom("smooth");
+                          }}
+                          className={`rounded-2xl max-h-[260px] max-w-[260px] sm:max-w-[320px] object-cover cursor-pointer shadow-xs animate-fadeIn hover:opacity-95 transition-opacity ${
+                            isMe ? "rounded-tr-xs" : "rounded-tl-xs"
                           }`}
                         />
                       ) : (
@@ -1330,6 +1483,71 @@ export default function WebSocket() {
   ${!message ? "!h-[40px]" : "leading-normal"}`}
               />
 
+              {/* Hidden photo input */}
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                onChange={handlePhotoFileChange}
+                className="hidden"
+              />
+
+              {/* Photo upload */}
+              <button
+                type="button"
+                title="Share photo"
+                onClick={() => fileInputRef.current?.click()}
+                className={`p-[6px] rounded-full cursor-pointer grid place-items-center transition-colors ${
+                  darkMode
+                    ? "bg-[#193830] hover:bg-[#214a40] text-emerald-200"
+                    : "bg-gray-100 hover:bg-gray-200 text-gray-500"
+                }`}
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="size-5"
+                >
+                  <rect width="18" height="18" x="3" y="3" rx="2" ry="2" />
+                  <circle cx="9" cy="9" r="2" />
+                  <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" />
+                </svg>
+              </button>
+
+              {/* Webcam photo capture */}
+              <button
+                type="button"
+                title="Take photo with camera"
+                onClick={() => {
+                  setCapturedPhoto("");
+                  setCameraOpen(true);
+                }}
+                className={`p-[6px] rounded-full cursor-pointer grid place-items-center transition-colors ${
+                  darkMode
+                    ? "bg-[#193830] hover:bg-[#214a40] text-emerald-200"
+                    : "bg-gray-100 hover:bg-gray-200 text-gray-500"
+                }`}
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="size-5"
+                >
+                  <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
+                  <circle cx="12" cy="13" r="3" />
+                </svg>
+              </button>
+
               {/* GIF picker */}
               <div ref={gifWrapRef} className="relative flex items-center">
                 <button
@@ -1458,6 +1676,155 @@ export default function WebSocket() {
               </div>
             </DialogPanel>
           </div>
+        </div>
+      </Dialog>
+
+      {/* Webcam Capture Dialog */}
+      <Dialog
+        open={cameraOpen}
+        onClose={closeCameraModal}
+        className="relative z-40"
+      >
+        <DialogBackdrop
+          transition
+          className="fixed inset-0 bg-black/70 backdrop-blur-xs transition-opacity data-closed:opacity-0"
+        />
+        <div className="fixed inset-0 z-40 w-screen overflow-y-auto">
+          <div className="flex min-h-full items-center justify-center p-4">
+            <DialogPanel
+              className={`w-full max-w-md rounded-2xl overflow-hidden shadow-2xl border border-solid ${
+                darkMode
+                  ? "bg-[#112822] border-[#1f4238] text-emerald-50"
+                  : "bg-white border-gray-100 text-gray-900"
+              }`}
+            >
+              <div
+                className={`px-4 py-3 flex items-center justify-between border-b border-solid ${
+                  darkMode ? "border-[#1b3a31]" : "border-gray-100"
+                }`}
+              >
+                <DialogTitle className="text-sm font-semibold">
+                  Take a Photo
+                </DialogTitle>
+                <div className="flex items-center gap-[8px]">
+                  {!capturedPhoto && !cameraError && (
+                    <button
+                      type="button"
+                      title="Switch camera"
+                      onClick={() =>
+                        setFacingMode((m) =>
+                          m === "user" ? "environment" : "user",
+                        )
+                      }
+                      className={`text-xs px-[10px] py-[4px] rounded-full cursor-pointer transition-colors ${
+                        darkMode
+                          ? "bg-[#193830] hover:bg-[#214a40] text-emerald-100"
+                          : "bg-gray-100 hover:bg-gray-200 text-gray-700"
+                      }`}
+                    >
+                      Flip
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={closeCameraModal}
+                    className={`p-[4px] rounded-full cursor-pointer ${
+                      darkMode ? "hover:bg-[#193830]" : "hover:bg-gray-100"
+                    }`}
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-4">
+                {cameraError ? (
+                  <div className="h-[240px] grid place-items-center text-center px-4">
+                    <p className="text-xs text-red-400">{cameraError}</p>
+                  </div>
+                ) : capturedPhoto ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={capturedPhoto}
+                    alt="Captured preview"
+                    className="w-full max-h-[340px] object-cover rounded-xl"
+                  />
+                ) : (
+                  <video
+                    ref={videoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className="w-full max-h-[340px] object-cover rounded-xl bg-black"
+                  />
+                )}
+              </div>
+
+              <div
+                className={`px-4 py-3 flex items-center justify-end gap-[8px] border-t border-solid ${
+                  darkMode ? "border-[#1b3a31]" : "border-gray-100"
+                }`}
+              >
+                {capturedPhoto ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setCapturedPhoto("")}
+                      className={`px-4 py-2 rounded-lg text-xs font-medium cursor-pointer ${
+                        darkMode
+                          ? "bg-[#193830] hover:bg-[#214a40] text-emerald-100"
+                          : "bg-gray-100 hover:bg-gray-200 text-gray-700"
+                      }`}
+                    >
+                      Retake
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        sendPhotoDataUrl(capturedPhoto);
+                        closeCameraModal();
+                      }}
+                      className="px-4 py-2 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer"
+                    >
+                      Send Photo
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={Boolean(cameraError)}
+                    onClick={captureFromCamera}
+                    className="px-5 py-2 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer disabled:opacity-50"
+                  >
+                    Capture
+                  </button>
+                )}
+              </div>
+            </DialogPanel>
+          </div>
+        </div>
+      </Dialog>
+
+      {/* Photo Lightbox Preview */}
+      <Dialog
+        open={Boolean(previewImage)}
+        onClose={() => setPreviewImage("")}
+        className="relative z-50"
+      >
+        <DialogBackdrop className="fixed inset-0 bg-black/85 backdrop-blur-xs" />
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          onClick={() => setPreviewImage("")}
+        >
+          {previewImage && (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={previewImage}
+              alt="Full photo"
+              onClick={(e) => e.stopPropagation()}
+              className="max-w-full max-h-[90dvh] rounded-xl shadow-2xl object-contain"
+            />
+          )}
         </div>
       </Dialog>
     </>
